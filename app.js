@@ -10,7 +10,7 @@
   const route = appsScript ? (routeQuery.get('admin') === '1' ? (adminDisabled ? '/not-found' : '/admin') : ['doctor', 'classification'].includes(routeQuery.get('survey')) ? `/${routeQuery.get('survey')}` : '/') : location.pathname.replace(/\/$/, '') || '/';
   const survey = route === '/classification' ? 'classification' : 'doctor';
   const tokenNamespace = `dermtrust:${publicBase.pathname}:${config.apiUrl || ''}:`;
-  const state = { meta: null, session: null, doctorStep: 0, taxonomyStep: 0, doctor: {}, taxonomy: {}, busy: false, expired: false, saveTimer: null, saveChain: Promise.resolve(), dirtyVersion: 0, saveText: '', saveError: false, admin: null, syncBusy: false };
+  const state = { meta: null, session: null, doctorStep: 0, taxonomyStep: 0, doctor: {}, taxonomy: {}, busy: false, finalizing: false, expired: false, saveTimer: null, saveChain: Promise.resolve(), draftRun: null, pendingDraft: null, draftEpoch: 0, dirtyVersion: 0, savedDraftVersion: 0, saveText: '', saveError: false, recoveryMessage: '', backupAvailable: null, admin: null, syncBusy: false };
   let fieldMap = new Map();
   let saveNode;
   let globalError;
@@ -57,6 +57,59 @@
       else storage.removeItem(tokenNamespace + kind);
     } catch { throw { code: 'SESSION_STORAGE_UNAVAILABLE', message: '浏览器未能保存答题会话，请允许本地存储后重试。' }; }
   }
+  function pendingFinalKey() { return tokenNamespace + `pending-final:${survey}`; }
+  function clearPendingFinal() {
+    if (!appsScript) return;
+    try { localStorage.removeItem(pendingFinalKey()); } catch { /* server acknowledgement remains authoritative */ }
+  }
+  function readPendingFinal() {
+    if (!appsScript) return null;
+    try {
+      const raw = localStorage.getItem(pendingFinalKey());
+      return raw ? JSON.parse(raw) : null;
+    } catch { clearPendingFinal(); return null; }
+  }
+  function persistPendingFinal(answers, assignmentId) {
+    if (!appsScript) return null;
+    const sessionToken = readToken(survey);
+    if (!sessionToken) { clearPendingFinal(); return false; }
+    try {
+      const record = JSON.stringify({ kind: 'pending-final', version: 1, survey, sessionToken, assignmentId: assignmentId || null, answers, savedAt: new Date().toISOString() });
+      if (record.length > 512000) { clearPendingFinal(); return false; }
+      localStorage.setItem(pendingFinalKey(), record);
+      return true;
+    } catch { clearPendingFinal(); return false; }
+  }
+  function reconcilePendingFinal(restore = false) {
+    const record = readPendingFinal();
+    if (!record) return;
+    const object = value => value && typeof value === 'object' && !Array.isArray(value);
+    if (record.kind !== 'pending-final' || record.version !== 1 || record.survey !== survey || record.sessionToken !== readToken(survey) || !state.session?.profile || !object(record.answers)) { clearPendingFinal(); return; }
+    if (survey === 'doctor') {
+      const assignment = state.session.assignment;
+      if (assignment?.status === 'submitted') { clearPendingFinal(); return; }
+      if (!assignment || assignment.status !== 'in_progress' || assignment.id !== record.assignmentId || state.expired || !object(record.answers.scores)) { clearPendingFinal(); return; }
+      if (restore) { state.doctor = clone(record.answers); state.doctorStep = 2; }
+    } else {
+      if (state.session.taxonomy?.submitted) { clearPendingFinal(); return; }
+      if (record.assignmentId !== null || !object(record.answers.categories) || !object(record.answers.overall)) { clearPendingFinal(); return; }
+      if (restore) { state.taxonomy = clone(record.answers); state.taxonomyStep = taxonomyDomains().length; }
+    }
+    if (restore) {
+      state.dirtyVersion++;
+      state.recoveryMessage = '上次提交未完成，答案已恢复，请重新提交。';
+    }
+    return record;
+  }
+  function refreshPendingFinalFromEdit() {
+    if (!reconcilePendingFinal()) return;
+    state.backupAvailable = persistPendingFinal(clone(survey === 'doctor' ? state.doctor : state.taxonomy), survey === 'doctor' ? state.session.assignment.id : null);
+  }
+  function requireFinalAcknowledgement(session, assignmentId = null) {
+    const confirmed = survey === 'doctor' ? session.assignment?.status === 'submitted' && session.assignment.id === assignmentId : session.taxonomy?.submitted === true;
+    if (!confirmed) throw { code: 'SUBMISSION_UNCONFIRMED', message: '服务器尚未确认提交，请重试。' };
+    clearPendingFinal();
+  }
   function apiError(data, status) {
     return { code: data?.error?.code || `HTTP_${status}`, message: data?.error?.message || '操作未完成，请稍后重试。', fields: data?.error?.fields || [], status };
   }
@@ -68,8 +121,11 @@
       const scope = url.startsWith('/api/classification/') ? 'classification' : url.startsWith('/api/doctor/') ? 'doctor' : survey;
       let res;
       try {
-        res = await fetch(config.apiUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=UTF-8' }, credentials: 'omit', redirect: 'follow', body: JSON.stringify({ path: url, method: options.method || 'GET', sessionToken: readToken(scope), adminSessionToken: readToken('admin'), body: options.body || {} }) });
-      } catch { throw { code: 'NETWORK_ERROR', message: '无法连接问卷服务，请检查网络后重试。当前填写内容仍保留在本页。' }; }
+        res = await fetch(config.apiUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=UTF-8' }, credentials: 'omit', redirect: 'follow', signal: options.signal, body: JSON.stringify({ path: url, method: options.method || 'GET', sessionToken: readToken(scope), adminSessionToken: readToken('admin'), body: options.body || {} }) });
+      } catch (error) {
+        if (error?.name === 'AbortError') throw { code: 'REQUEST_ABORTED', message: '请求已取消。' };
+        throw { code: 'NETWORK_ERROR', message: '无法连接问卷服务，请检查网络后重试。当前填写内容仍保留在本页。' };
+      }
       let envelope;
       try { envelope = await res.json(); }
       catch { throw { code: 'SERVER_ERROR', message: '问卷服务返回异常，请稍后重试。' }; }
@@ -79,15 +135,18 @@
         if (envelope.status === 401 && url.startsWith('/api/admin/')) writeToken('admin', '');
         throw apiError(envelope.data, envelope.status);
       }
-      if (typeof envelope.sessionToken === 'string' && envelope.sessionToken) writeToken(scope, envelope.sessionToken);
-      if (typeof envelope.adminSessionToken === 'string' && envelope.adminSessionToken) writeToken('admin', envelope.adminSessionToken);
+      if (typeof envelope.sessionToken === 'string' && envelope.sessionToken && envelope.sessionToken !== readToken(scope)) writeToken(scope, envelope.sessionToken);
+      if (typeof envelope.adminSessionToken === 'string' && envelope.adminSessionToken && envelope.adminSessionToken !== readToken('admin')) writeToken('admin', envelope.adminSessionToken);
       if (url === '/api/admin/logout') writeToken('admin', '');
       return envelope.data;
     }
     const headers = { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...options.headers };
     let res;
     try { res = await fetch(url, { credentials: 'same-origin', ...options, headers, body: options.body ? JSON.stringify(options.body) : undefined }); }
-    catch { throw { code: 'NETWORK_ERROR', message: '网络连接中断，请稍后重试。当前填写内容仍保留在本页。' }; }
+    catch (error) {
+      if (error?.name === 'AbortError') throw { code: 'REQUEST_ABORTED', message: '请求已取消。' };
+      throw { code: 'NETWORK_ERROR', message: '网络连接中断，请稍后重试。当前填写内容仍保留在本页。' };
+    }
     let data;
     try { data = await res.json(); } catch { throw { code: 'SERVER_ERROR', message: '服务暂时不可用，请稍后重试。' }; }
     if (!res.ok) throw apiError(data, res.status);
@@ -97,6 +156,8 @@
     if (error?.code === 'LEASE_EXPIRED' || error?.code === 'ASSIGNMENT_EXPIRED') {
       state.expired = true;
       clearTimeout(state.saveTimer);
+      state.pendingDraft = null;
+      clearPendingFinal();
       render();
       return;
     }
@@ -139,6 +200,7 @@
     if (saveNode) { saveNode.textContent = text; saveNode.className = `save-line${error ? ' error' : ''}`; }
   }
   function assignSession(session) {
+    invalidateDrafts();
     state.session = session;
     state.doctor = clone(session.assignment?.answers || {});
     state.doctor.scores ||= {};
@@ -146,35 +208,83 @@
     state.taxonomy.categories ||= {};
     state.taxonomy.overall ||= {};
     state.expired = session.assignment?.status === 'expired';
+    state.dirtyVersion = 0;
+    state.savedDraftVersion = 0;
+    state.recoveryMessage = '';
+    reconcilePendingFinal();
+  }
+  function draftKey() { return route === '/doctor' ? `doctor:${state.session?.assignment?.id || ''}` : 'classification'; }
+  function invalidateDrafts() {
+    clearTimeout(state.saveTimer);
+    state.pendingDraft = null;
+    state.draftEpoch++;
+    const previous = state.draftRun;
+    state.draftRun = null;
+    state.saveChain = Promise.resolve();
+    previous?.controller?.abort();
   }
   function dirty() {
+    if (state.finalizing) return;
     state.dirtyVersion++;
-    updateSaveStatus('有未保存的填写内容');
+    refreshPendingFinalFromEdit();
+    updateSaveStatus(state.backupAvailable === false ? '本机未能保存最新副本，请保持页面打开后提交。' : '有未保存的填写内容', state.backupAvailable === false);
     clearTimeout(state.saveTimer);
     state.saveTimer = setTimeout(() => saveDraft().catch(() => {}), 1100);
   }
   async function saveDraft(manual = false) {
     clearTimeout(state.saveTimer);
     const isDoctor = route === '/doctor';
-    if (!state.session?.profile || state.expired || (isDoctor && state.session.assignment?.status !== 'in_progress') || (!isDoctor && state.session.taxonomy?.submitted)) return;
-    const payload = isDoctor ? { assignmentId: state.session.assignment.id, answers: clone(state.doctor) } : { answers: clone(state.taxonomy) };
+    if (state.finalizing || !state.session?.profile || state.expired || (isDoctor && state.session.assignment?.status !== 'in_progress') || (!isDoctor && state.session.taxonomy?.submitted)) return;
+    const key = draftKey();
+    const epoch = state.draftEpoch;
     const version = state.dirtyVersion;
-    const endpoint = isDoctor ? '/api/doctor/draft' : '/api/classification/draft';
-    const request = state.saveChain.catch(() => {}).then(async () => {
-      updateSaveStatus('正在保存…');
-      try {
-        const session = await api(endpoint, { method: 'PUT', body: payload });
-        if (session.assignment?.id === state.session.assignment?.id && session.assignment?.expiresAt) state.session.assignment.expiresAt = session.assignment.expiresAt;
-        updateSaveStatus(version === state.dirtyVersion ? `已保存 · ${new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' }).format(new Date())}` : '有未保存的填写内容');
-        return session;
-      } catch (err) {
-        updateSaveStatus('保存未完成，请重试', true);
-        if (manual || err.code === 'LEASE_EXPIRED') showError(err);
-        throw err;
-      }
+    const active = state.draftRun?.request;
+    if (version > state.savedDraftVersion && !(active?.key === key && active.epoch === epoch && active.version === version)) {
+      state.pendingDraft = { key, epoch, version, endpoint: isDoctor ? '/api/doctor/draft' : '/api/classification/draft', payload: isDoctor ? { assignmentId: state.session.assignment.id, answers: clone(state.doctor) } : { answers: clone(state.taxonomy) } };
+    }
+    if (!state.draftRun && state.pendingDraft) {
+      const run = { epoch, request: null, controller: null, promise: null };
+      state.draftRun = run;
+      run.promise = (async () => {
+        try {
+          while (state.pendingDraft && state.draftRun === run && !state.finalizing && !state.expired) {
+            const request = state.pendingDraft;
+            state.pendingDraft = null; run.request = request;
+            run.controller = typeof AbortController === 'function' ? new AbortController() : null;
+            updateSaveStatus('正在保存…');
+            try {
+              const session = await api(request.endpoint, { method: 'PUT', body: request.payload, signal: run.controller?.signal });
+              if (state.draftRun !== run || request.epoch !== state.draftEpoch || request.key !== draftKey()) return;
+              state.savedDraftVersion = Math.max(state.savedDraftVersion, request.version);
+              if (session.assignment?.id === state.session.assignment?.id && session.assignment?.expiresAt) state.session.assignment.expiresAt = session.assignment.expiresAt;
+              updateSaveStatus(request.version === state.dirtyVersion ? `已保存 · ${new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' }).format(new Date())}` : '有未保存的填写内容');
+            } catch (error) {
+              if (state.draftRun !== run || request.epoch !== state.draftEpoch || request.key !== draftKey()) return;
+              updateSaveStatus('保存未完成，请重试', true);
+              if (error.code === 'LEASE_EXPIRED' || error.code === 'ASSIGNMENT_EXPIRED') showError(error);
+              throw error;
+            }
+            run.request = null; run.controller = null;
+          }
+        } finally { if (state.draftRun === run) state.draftRun = null; }
+      })();
+      state.saveChain = run.promise;
+    } else if (!state.draftRun && manual) updateSaveStatus('已保存');
+    const pending = state.saveChain;
+    if (!manual) return pending;
+    return pending.catch(error => {
+      if (epoch === state.draftEpoch && key === draftKey() && !state.finalizing) showError(error);
+      throw error;
     });
-    state.saveChain = request;
-    return request;
+  }
+  function beginFinalization(answers, assignmentId = null) {
+    const snapshot = clone(answers);
+    state.backupAvailable = persistPendingFinal(snapshot, assignmentId);
+    state.busy = true;
+    state.finalizing = true;
+    invalidateDrafts();
+    updateSaveStatus('正在提交问卷…');
+    return snapshot;
   }
   function pageHeader(eyebrow, title, lead, minutes) {
     return h('div', {}, h('p', { class: 'eyebrow' }, eyebrow), h('h1', { class: 'page-title' }, title), lead ? h('p', { class: 'lead' }, lead) : null, minutes ? h('div', { class: 'meta-line' }, h('span', { class: 'duration' }, `预计 ${minutes} 分钟`), h('span', {}, '作答不限时')) : null);
@@ -273,7 +383,7 @@
     root.append(h('section', { class: 'completion' }, h('div', { class: 'completion-mark', 'aria-hidden': 'true' }, '✓'), h('p', { class: 'eyebrow' }, '已提交'), h('h1', { class: 'page-title' }, doctor ? '病历评价已完成' : '分类评价已完成'), h('p', {}, '感谢您参与本次研究，您的评价已保存。'), detail ? h('div', { class: 'result-details' }, `问卷编号 ${detail} · 提交于 ${fmtDate(state.session.assignment.submittedAt)}`) : null, h('div', { class: 'actions' }, link('返回首页', '/', 'secondary'))));
   }
   function flowNav(labels, active, change) {
-    return h('ol', { class: 'flow-nav', 'aria-label': '填写步骤' }, labels.map((label, index) => h('li', {}, h('button', { class: `step-button${active === index ? ' active' : ''}`, type: 'button', 'aria-current': active === index ? 'step' : null, on: { click: () => change(index) } }, h('span', { class: 'step-no', 'aria-hidden': 'true' }, index + 1), label))));
+    return h('ol', { class: 'flow-nav', 'aria-label': '填写步骤' }, labels.map((label, index) => h('li', {}, h('button', { class: `step-button${active === index ? ' active' : ''}`, type: 'button', disabled: state.finalizing, 'aria-current': active === index ? 'step' : null, on: { click: () => change(index) } }, h('span', { class: 'step-no', 'aria-hidden': 'true' }, index + 1), label))));
   }
   function radioQuestion(key, text, choices, value, onChange, opts = {}) {
     const fieldset = register(key, h('fieldset', { class: `question${opts.class ? ` ${opts.class}` : ''}` }, h('legend', {}, text)));
@@ -307,6 +417,7 @@
     const a = state.doctor;
     const roundLabel = state.session.assignment.round ? `第${state.session.assignment.round}轮 · ` : '';
     root.append(pageHeader('专家评价', '病历与模型回答评价', '', 10), h('div', { class: 'survey-top' }, h('span', {}, `${roundLabel}问卷 ${c.id} · 病历 ${c.caseId}`), saveNode = h('span', { class: `save-line${state.saveError ? ' error' : ''}`, role: 'status', 'aria-live': 'polite' }, state.saveText)), flowNav(['病历图文判断', '评分标准评价', '模型回答评分'], state.doctorStep, navigateDoctor), errorBox());
+    if (state.recoveryMessage) root.append(h('p', { class: 'notice', role: 'status' }, state.recoveryMessage));
     const section = h('section', { class: 'section-surface' });
     if (state.doctorStep === 0) {
       section.append(h('h2', { class: 'section-title' }, '第一部分　病历资料与图文判断'));
@@ -358,17 +469,21 @@
     return h('div', { class: 'bottom-nav' }, step > 0 ? button('← 上一步', () => navigate(step - 1), 'secondary', { disabled: state.busy }) : h('span'), h('div', { class: 'right-actions' }, button('保存进度', () => saveDraft(true).catch(() => {}), 'tertiary', { disabled: state.busy }), step < count - 1 ? button('下一步 →', () => navigate(step + 1), 'primary', { disabled: state.busy }) : button(state.busy ? '正在提交…' : '提交问卷', submit, 'primary', { disabled: state.busy })));
   }
   async function submitDoctor() {
-    if (state.busy) return; clearErrors();
+    if (state.busy || state.expired) return; clearErrors();
     for (let i = 0; i < 3; i++) {
       const missing = doctorMissing(i);
       if (missing.length) { state.doctorStep = i; render(); validate(missing); return; }
     }
-    state.busy = true; render();
+    const assignmentId = state.session.assignment.id;
+    const answers = beginFinalization(state.doctor, assignmentId);
+    render();
     try {
-      await saveDraft(true);
-      assignSession(await api('/api/doctor/submit', { method: 'POST', body: { assignmentId: state.session.assignment.id, answers: clone(state.doctor) } }));
+      const session = await api('/api/doctor/submit', { method: 'POST', body: { assignmentId, answers } });
+      requireFinalAcknowledgement(session, assignmentId);
+      assignSession(session);
       updateSaveStatus(''); render(); root.scrollIntoView({ behavior: 'smooth' });
-    } catch (error) { state.busy = false; render(); showError(error); } finally { state.busy = false; }
+    } catch (error) { state.busy = false; state.finalizing = false; updateSaveStatus(state.backupAvailable === false ? '提交未完成，当前答案仍在本页，请保持页面打开后重试。' : '提交未完成，请重试', true); render(); showError(error); }
+    finally { state.busy = false; state.finalizing = false; }
   }
   function showImage(src, alt) {
     const dialog = h('dialog', { class: 'image-dialog' }, h('div', { class: 'actions' }, button('关闭', () => dialog.close(), 'secondary small')), h('img', { src, alt }));
@@ -416,6 +531,7 @@
   function renderTaxonomy() {
     const t = taxonomy(), domains = taxonomyDomains(), step = state.taxonomyStep;
     root.append(pageHeader('专家评价', '分类体系合理性评价', '', 5), h('div', { class: 'survey-top' }, h('span', {}, '分类体系专家评审'), saveNode = h('span', { class: `save-line${state.saveError ? ' error' : ''}`, role: 'status', 'aria-live': 'polite' }, state.saveText)), flowNav([...domains, '整体评价'], step, navigateTaxonomy), errorBox());
+    if (state.recoveryMessage) root.append(h('p', { class: 'notice', role: 'status' }, state.recoveryMessage));
     const section = h('section', { class: 'section-surface' });
     if (step < domains.length) {
       section.append(h('h2', { class: 'section-title' }, `${['一', '二', '三'][step] || step + 1}、${domains[step]}`));
@@ -468,12 +584,15 @@
       const missing = taxonomyMissing(i);
       if (missing.length) { state.taxonomyStep = i; render(); validate(missing); return; }
     }
-    state.busy = true; render();
+    const answers = beginFinalization(state.taxonomy);
+    render();
     try {
-      await saveDraft(true);
-      assignSession(await api('/api/classification/submit', { method: 'POST', body: { answers: clone(state.taxonomy) } }));
+      const session = await api('/api/classification/submit', { method: 'POST', body: { answers } });
+      requireFinalAcknowledgement(session);
+      assignSession(session);
       updateSaveStatus(''); render(); root.scrollIntoView({ behavior: 'smooth' });
-    } catch (error) { state.busy = false; render(); showError(error); } finally { state.busy = false; }
+    } catch (error) { state.busy = false; state.finalizing = false; updateSaveStatus(state.backupAvailable === false ? '提交未完成，当前答案仍在本页，请保持页面打开后重试。' : '提交未完成，请重试', true); render(); showError(error); }
+    finally { state.busy = false; state.finalizing = false; }
   }
   function renderAdminLogin() {
     root.replaceChildren(); fieldMap = new Map();
@@ -565,6 +684,7 @@
       else renderDoctor();
     } else if (state.session.taxonomy?.submitted) renderCompletion('classification');
     else renderTaxonomy();
+    if (state.finalizing) root.querySelectorAll('input,select,textarea').forEach(control => control.disabled = true);
   }
   async function init() {
     if (adminDisabled && routeQuery.get('admin') === '1') { render(); return; }
@@ -580,17 +700,21 @@
         const [meta, session] = await Promise.all([api('/api/meta'), api('/api/classification/session')]);
         state.meta = meta; assignSession(session);
       }
+      reconcilePendingFinal(true);
       render();
     } catch (error) {
       root.replaceChildren(pageHeader('', '暂时无法载入问卷', '请检查网络连接后重试。'), errorBox(), button('重新载入', () => location.reload())); showError(error);
     }
   }
   setInterval(async () => {
-    if (route !== '/doctor' || state.busy || state.expired || document.hidden || state.session?.assignment?.status !== 'in_progress') return;
+    if (route !== '/doctor' || state.busy || state.finalizing || state.expired || document.hidden || state.session?.assignment?.status !== 'in_progress') return;
+    const epoch = state.draftEpoch;
+    const assignmentId = state.session.assignment.id;
     try {
-      const session = await api('/api/doctor/heartbeat', { method: 'POST', body: { assignmentId: state.session.assignment.id } });
+      const session = await api('/api/doctor/heartbeat', { method: 'POST', body: { assignmentId } });
+      if (epoch !== state.draftEpoch || state.finalizing || state.session?.assignment?.id !== assignmentId || state.session.assignment.status !== 'in_progress') return;
       if (session.assignment?.expiresAt) state.session.assignment.expiresAt = session.assignment.expiresAt;
-    } catch (error) { if (error.code === 'LEASE_EXPIRED') showError(error); }
+    } catch (error) { if (epoch === state.draftEpoch && !state.finalizing && state.session?.assignment?.status === 'in_progress' && error.code === 'LEASE_EXPIRED') showError(error); }
   }, 40000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden && route === '/doctor' && state.session?.assignment?.status === 'in_progress' && new Date(state.session.assignment.expiresAt).getTime() <= Date.now()) { state.expired = true; render(); } });
   init();
