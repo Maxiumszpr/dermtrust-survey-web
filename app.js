@@ -194,6 +194,20 @@
     register(name, input);
     return { wrap, input };
   }
+  async function saveProfileAndEnter(profile, report = () => {}) {
+    if (appsScript && survey === 'doctor') {
+      report('正在登记信息并获取病例…');
+      return api('/api/doctor/start', { method: 'POST', body: { profile } });
+    }
+    report('正在登记信息…');
+    const session = await api(`/api/${survey}/profile`, { method: 'POST', body: profile });
+    if (survey === 'doctor') {
+      assignSession(session);
+      report('信息已登记，正在获取病例…');
+      return api('/api/doctor/claim', { method: 'POST', body: {} });
+    }
+    return session;
+  }
   function renderProfile() {
     const isDoctor = route === '/doctor';
     root.append(pageHeader(isDoctor ? '病历与模型回答评价' : '分类体系合理性评价', '专家信息登记', '请登记您的专业背景后进入评价。', isDoctor ? 10 : 5));
@@ -209,19 +223,30 @@
       textField(isDoctor ? '皮肤科相关经历' : '模型评测相关经历', 'dermatologyExperience', '', { options: isDoctor ? ['已修读相关课程', '见习', '实习', '临床工作', '科研工作', '其他'] : ['模型安全研究', '模型评测', '医学AI研究', '临床研究', '其他'] }),
     ];
     grid.append(...fields.map(f => f.wrap));
-    const submit = h('button', { class: 'button', type: 'submit' }, isDoctor ? '保存信息并开始评价' : '保存信息并进入问卷');
-    form.append(grid, h('div', { class: 'form-actions' }, submit));
+    const submitLabel = isDoctor ? '保存信息并开始评价' : '保存信息并进入问卷';
+    const submit = h('button', { class: 'button', type: 'submit' }, submitLabel);
+    const progress = h('p', { class: 'hint', role: 'status', 'aria-live': 'polite', hidden: true });
+    form.append(grid, h('div', { class: 'form-actions' }, submit, progress));
     form.addEventListener('submit', async event => {
       event.preventDefault(); if (state.busy) return; clearErrors();
       const values = Object.fromEntries(fields.map(f => [f.input.name, f.input.value.trim()]));
       if (!validate(['englishName', 'grade', 'gender', 'specialty'].filter(key => !values[key]))) return;
       state.busy = true; submit.disabled = true;
+      form.setAttribute('aria-busy', 'true');
+      fields.forEach(({ input }) => input.disabled = true);
       try {
-        assignSession(await api(`/api/${survey}/profile`, { method: 'POST', body: values }));
-        if (isDoctor) assignSession(await api('/api/doctor/claim', { method: 'POST', body: {} }));
+        assignSession(await saveProfileAndEnter(values, message => {
+          submit.textContent = isDoctor ? '正在进入病例评价…' : '正在进入问卷…';
+          progress.textContent = message; progress.hidden = false;
+        }));
         state.busy = false;
         render();
-      } catch (error) { state.busy = false; if (state.session?.profile) render(); showError(error); } finally { state.busy = false; submit.disabled = false; }
+      } catch (error) { state.busy = false; if (state.session?.profile) render(); showError(error); }
+      finally {
+        state.busy = false; submit.disabled = false; submit.textContent = submitLabel;
+        form.setAttribute('aria-busy', 'false'); progress.hidden = true;
+        fields.forEach(({ input }) => input.disabled = false);
+      }
     });
     root.append(form);
   }
@@ -550,8 +575,12 @@
     if (route === '/admin') { document.title = '研究数据管理 · DermTrust'; await loadAdmin(); return; }
     if (route === '/' || !['/doctor', '/classification'].includes(route)) { render(); return; }
     try {
-      const [meta, session] = await Promise.all([api('/api/meta'), api(`/api/${survey}/session`)]);
-      state.meta = meta; assignSession(session); render();
+      if (route === '/doctor') assignSession(await api('/api/doctor/session'));
+      else {
+        const [meta, session] = await Promise.all([api('/api/meta'), api('/api/classification/session')]);
+        state.meta = meta; assignSession(session);
+      }
+      render();
     } catch (error) {
       root.replaceChildren(pageHeader('', '暂时无法载入问卷', '请检查网络连接后重试。'), errorBox(), button('重新载入', () => location.reload())); showError(error);
     }
